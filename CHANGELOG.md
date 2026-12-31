@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Codex (desktop and CLI) and Cursor connect via `MCP_BEARER_TOKEN`: their
   MCP OAuth configs only support public (PKCE-only) clients, which this
   server does not accept.
+- **Release process converted to semantic-release + GitFlow.** The next
+  version is computed from Conventional Commit messages on `main` (CI
+  `release` job); `scripts/sync-version.py` writes it into `pyproject.toml`
+  and semantic-release tags `vX.Y.Z`. Feature/fix branches now target
+  `develop` instead of `main`. In `release.yml`, the PyPI-publish job is
+  skipped outside the upstream `mlennie/hermes-mcp` repository (the fork
+  cannot publish to a PyPI project it does not own).
 
 ### Security
 - **Reverted the PKCE-only public-client change (never released).** An

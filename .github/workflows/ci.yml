@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+    branches: [main, develop]
 
 jobs:
   test:
@@ -37,3 +38,29 @@ jobs:
 
       - name: Tests (pytest)
         run: pytest
+
+  release:
+    needs: test
+    # GitFlow: semantic-release runs only on pushes to main (the release
+    # branch). develop pushes and PRs run tests but never cut a release.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write          # push the release commit + v* tag
+      issues: write            # @semantic-release/github success/fail steps
+      pull-requests: write     # touch PRs linked to the release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # semantic-release needs full history + tags
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          # Node 22 (npm 10.x): semantic-release 25 supports ^22.14.
+          node-version: '22'
+      - name: Install release tooling
+        run: npm ci
+      - name: semantic-release
+        run: npx semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

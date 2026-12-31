@@ -410,6 +410,20 @@ Code-side mitigations baked in:
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
+This repo uses **GitFlow + [semantic-release](https://semantic-release.gitbook.io/)**:
+
+- Branch `feature/*` or `fix/*` off **`develop`**; open PRs against `develop`.
+- Merging `develop` into `main` cuts a release: CI on `main` runs
+  semantic-release, which computes the next version from
+  [Conventional Commit](https://www.conventionalcommits.org/) messages
+  (`feat:` → minor, `fix:` → patch, `BREAKING CHANGE` → major;
+  `docs:`/`chore:` → no release), writes it into `pyproject.toml`, commits it,
+  and pushes a `vX.Y.Z` tag.
+- **Do not bump versions or create tags by hand** — releases are derived from
+  commit messages. The tag push then triggers the `release` workflow
+  (build + GitHub Release; publishing to PyPI only runs on the upstream
+  `mlennie/hermes-mcp` repository, which owns the PyPI project).
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

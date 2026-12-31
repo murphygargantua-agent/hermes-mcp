@@ -57,6 +57,13 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: build
+    # This fork CANNOT publish to the upstream PyPI project `hermes-mcp`,
+    # which is owned by mlennie — Trusted Publishing (OIDC) is bound to the
+    # upstream repository, so an id-token push from any other repo is
+    # rejected. This job therefore only runs on the upstream repo; forks
+    # still get `build` and `github-release` on the same v* tag (the tag
+    # itself is created by semantic-release in ci.yml on a push to main).
+    if: github.repository == 'mlennie/hermes-mcp'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

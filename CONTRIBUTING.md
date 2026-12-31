@@ -18,12 +18,27 @@ mypy src/
 pytest
 ```
 
-## How to propose changes
+## How to propose changes (GitFlow)
 
 1. Open an issue first for anything beyond a typo or doc fix. Especially before adding new MCP tools or new dependencies — the project deliberately keeps its surface tiny.
-2. Branch off `main`, make focused commits, add tests for new behavior.
-3. Keep `CHANGELOG.md` updated under the `Unreleased` section.
-4. Open a PR. CI must pass before review.
+2. Branch off **`develop`** — `feature/<summary>` for new work, `fix/<summary>` for bug fixes — make focused commits, add tests for new behavior.
+3. Open a PR **against `develop`**. CI must pass before review.
+4. Keep `CHANGELOG.md` updated under the `Unreleased` section.
+5. Releases happen when `develop` is merged into `main` (see [Release process](#release-process)); never open PRs against `main` directly.
+
+### Commit messages: Conventional Commits
+
+Releases are **computed from commit messages** on `main`, so PR titles/commits must follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+feat: add hermes_schedule_cron tool      → minor release
+fix: refresh-token race on /token        → patch release
+docs: clarify tunnel setup               → no release
+refactor/test/ci/chore: ...              → no release
+feat!: drop bearer-token path            → major (or use BREAKING CHANGE footer)
+```
+
+Format: `type: summary` where type is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `ci`, `build`, `chore`, `revert`. A `BREAKING CHANGE:` footer (or `!` after the type) forces a major bump.
 
 ## Things we welcome
 
@@ -52,9 +67,22 @@ See [SECURITY.md](SECURITY.md). Do not open public issues for vulnerabilities.
 
 ## Release process
 
-(Maintainer notes; here for transparency.)
+Fully automated — **no manual version bumps and no hand-made tags.**
 
-1. Bump `__version__` in `src/hermes_mcp/__init__.py` and the version in `pyproject.toml`.
-2. Move `Unreleased` entries in `CHANGELOG.md` under the new version heading with today's date.
-3. Tag: `git tag v0.X.Y && git push --tags`.
-4. The `release` workflow publishes to PyPI via trusted publishing.
+1. Merge `develop` into `main` (the only branch semantic-release publishes from).
+2. CI's `release` job (`.github/workflows/ci.yml`, push to `main` only) runs
+   [semantic-release](https://semantic-release.gitbook.io/), which:
+   - analyzes Conventional Commit messages since the last tag and computes the
+     next version (`fix:` → patch, `feat:` → minor, `BREAKING CHANGE` → major;
+     `docs:`/`chore:`/etc. → no release);
+   - runs `scripts/sync-version.py` to write that version into `pyproject.toml`
+     (the single source of truth for the package version);
+   - commits `pyproject.toml` as `chore(release): X.Y.Z [skip ci]`, tags it
+     `vX.Y.Z`, pushes both, and creates the GitHub Release with generated notes.
+3. The `v*` tag push triggers `.github/workflows/release.yml`: build the
+   wheel/sdist, verify tag == `pyproject.toml`, create the GitHub Release from
+   the matching `CHANGELOG.md` section, and — **only on the upstream
+   `mlennie/hermes-mcp` repository**, which owns the PyPI project — publish to
+   PyPI via trusted publishing. Forks skip the PyPI job by design.
+
+Local dry-run (optional): `npm ci && npx semantic-release --dry-run`.
