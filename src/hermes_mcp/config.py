@@ -72,6 +72,9 @@ class Config:
     # `headers` config), since the OAuth client here is confidential.
     mcp_bearer_token: str | None = field(repr=False)
     log_level: LogLevel
+    # JSONL append log for async job records (JobStore). Default ./jobs.jsonl,
+    # override with HERMES_MCP_JOB_LOG; empty string disables persistence.
+    job_log_path: str = "./jobs.jsonl"
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -198,6 +201,14 @@ class Config:
                 bind_host,
             )
 
+        # Durable job log. Unset -> ./jobs.jsonl; whitespace-only or an
+        # explicit "-" disables persistence (in-memory jobs only).
+        job_log_path_raw = (e.get("HERMES_MCP_JOB_LOG") or "").strip()
+        if job_log_path_raw in {"-", "off", "none"}:
+            job_log_path = ""
+        else:
+            job_log_path = job_log_path_raw or "./jobs.jsonl"
+
         return cls(
             oauth_client_id=client_id,
             oauth_client_secret=client_secret,
@@ -212,6 +223,7 @@ class Config:
             allowed_redirect_uris=allowed_redirect_uris,
             mcp_bearer_token=mcp_bearer_token,
             log_level=log_level,
+            job_log_path=job_log_path,
         )
 
 

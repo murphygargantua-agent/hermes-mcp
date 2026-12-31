@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,6 +29,62 @@ VALID_ENV: dict[str, str] = {
 
 def _config() -> Config:
     return Config.from_env(VALID_ENV)
+
+
+def _await_job(jobs: JobStore, job_id: str, timeout: float = 2.0) -> None:
+    """Block until the background watcher finishes the given job, or fail.
+
+    Treats all terminal statuses (`completed`, `failed`, `cancelled`) as
+    finished. Tests that submit a job and then cancel it can use this to
+    confirm the watcher has fully exited rather than racing it.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = jobs.get(job_id)
+        if job is not None and job.status in {"completed", "failed", "cancelled"}:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} did not finish within {timeout}s")
+
+
+def _await_job_status(jobs: JobStore, job_id: str, status: str, timeout: float = 2.0) -> None:
+    """Block until the job reaches `status`, or fail."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = jobs.get(job_id)
+        if job is not None and job.status == status:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} did not reach status {status!r} within {timeout}s")
+
+
+def _await_attached_run(jobs: JobStore, job_id: str, run_id: str, timeout: float = 2.0) -> None:
+    """Block until the watcher has recorded `run_id` on the job."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = jobs.get(job_id)
+        if job is not None and job.hermes_run_id == run_id:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} never attached run {run_id} within {timeout}s")
+
+
+def _build(cfg: Config, client: MagicMock, jobs: JobStore | None = None) -> Any:
+    """build_app with a fast watcher poll cadence for tests."""
+    return build_app(cfg, client, jobs=jobs, run_poll_interval=0.01)
+
+
+def _completed_client(output: str = "the answer") -> MagicMock:
+    """MagicMock runs backend whose first run completes immediately."""
+    client = MagicMock()
+    client.start_run.return_value = "run_1"
+    client.get_run.return_value = {
+        "object": "hermes.run",
+        "run_id": "run_1",
+        "status": "completed",
+        "output": output,
+    }
+    return client
 
 
 def test_build_app_registers_hermes_ask() -> None:
@@ -143,22 +200,6 @@ def test_oauth_issuer_url_no_double_slash_in_resource_url() -> None:
 # --- async_mode + hermes_check ------------------------------------------------
 
 
-def _await_job(jobs: JobStore, job_id: str, timeout: float = 2.0) -> None:
-    """Block until the background worker finishes the given job, or fail.
-
-    Treats all terminal statuses (`completed`, `failed`, `cancelled`) as
-    finished. Tests that submit a job and then cancel it can use this to
-    confirm the worker has fully exited rather than racing it.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        job = jobs.get(job_id)
-        if job is not None and job.status in {"completed", "failed", "cancelled"}:
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"job {job_id} did not finish within {timeout}s")
-
-
 def test_build_app_registers_hermes_check() -> None:
     cfg = _config()
     client = MagicMock()
@@ -174,23 +215,30 @@ def test_async_mode_returns_pending_job_id_immediately() -> None:
     started = threading.Event()
     release = threading.Event()
 
-    def slow_ask(*_a: object, **_kw: object) -> str:
+    def slow_start(prompt: str, session_id: str | None = None) -> str:
+        del prompt, session_id
         started.set()
         release.wait(timeout=2)
-        return "eventual answer"
+        return "run_slow"
 
-    client.ask.side_effect = slow_ask
+    client.start_run.side_effect = slow_start
+    client.get_run.return_value = {
+        "object": "hermes.run",
+        "run_id": "run_slow",
+        "status": "completed",
+        "output": "eventual answer",
+    }
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
-    ask_tool = mcp._tool_manager.get_tool("hermes_ask")
+    mcp = _build(cfg, client, jobs=jobs)
+    ask_tool = mcp._tool_manager.get_tool("hermes_ask")  # type: ignore[attr-defined]
     assert ask_tool is not None
 
     out = ask_tool.fn(prompt="hi", session_id=None, toolsets=None, async_mode=True)
     payload = json.loads(out)
     assert payload["status"] == "pending"
     assert "job_id" in payload
-    # Worker must already be running by the time hermes_ask returns.
+    # Watcher must already be starting the run by the time hermes_ask returns.
     assert started.wait(timeout=1.0)
     release.set()
     _await_job(jobs, payload["job_id"])
@@ -198,11 +246,10 @@ def test_async_mode_returns_pending_job_id_immediately() -> None:
 
 def test_hermes_check_returns_completed_result() -> None:
     cfg = _config()
-    client = MagicMock()
-    client.ask.return_value = "the answer"
+    client = _completed_client()
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
     assert ask_tool is not None
@@ -217,15 +264,24 @@ def test_hermes_check_returns_completed_result() -> None:
     assert result_payload["status"] == "completed"
     assert result_payload["result"] == "the answer"
     assert "error" not in result_payload
+    # The job records the gateway run it wrapped.
+    assert result_payload["hermes_run_id"] == "run_1"
+    client.start_run.assert_called_once_with("hi", session_id=None)
 
 
-def test_hermes_check_returns_failed_on_hermes_error() -> None:
+def test_hermes_check_returns_failed_on_run_failure() -> None:
     cfg = _config()
     client = MagicMock()
-    client.ask.side_effect = HermesError("gateway exploded")
+    client.start_run.return_value = "run_1"
+    client.get_run.return_value = {
+        "object": "hermes.run",
+        "run_id": "run_1",
+        "status": "failed",
+        "error": "gateway exploded",
+    }
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
     assert ask_tool is not None
@@ -243,16 +299,17 @@ def test_hermes_check_returns_failed_on_hermes_error() -> None:
 
 
 def test_hermes_check_redacts_unexpected_exception_message() -> None:
-    """If the worker hits a non-HermesError exception, the message is NOT
+    """If the watcher hits a non-HermesError exception, the message is NOT
     echoed in the job record — only the exception type. Matches the existing
     'gateway error bodies are redacted from user-facing errors' invariant."""
     cfg = _config()
     client = MagicMock()
     secret = "SHOULD_NOT_LEAK_THROUGH_ERROR"
-    client.ask.side_effect = RuntimeError(secret)
+    client.start_run.return_value = "run_1"
+    client.get_run.side_effect = RuntimeError(secret)
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
     assert ask_tool is not None
@@ -294,15 +351,15 @@ def test_sync_mode_unchanged() -> None:
     client.ask.assert_called_once_with("hi", session_id="s1", toolsets=None)
 
 
-def test_async_mode_forwards_session_id_and_toolsets_to_worker() -> None:
-    """Worker thread must call client.ask with the same session_id and
-    toolsets the MCP caller supplied — a closure bug here would be silent."""
+def test_async_mode_starts_run_with_session_id_and_ignores_toolsets() -> None:
+    """The watcher must start the gateway run with the same session_id the
+    MCP caller supplied — a closure bug here would be silent. `toolsets` is
+    accepted for backward-compat but never reaches the runs API."""
     cfg = _config()
-    client = MagicMock()
-    client.ask.return_value = "ok"
+    client = _completed_client("ok")
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     assert ask_tool is not None
 
@@ -316,7 +373,8 @@ def test_async_mode_forwards_session_id_and_toolsets_to_worker() -> None:
     )
     _await_job(jobs, submit_payload["job_id"])
 
-    client.ask.assert_called_once_with("hi", session_id="sess-async", toolsets=["hermes-telegram"])
+    client.start_run.assert_called_once_with("hi", session_id="sess-async")
+    client.ask.assert_not_called()
 
 
 def test_build_app_registers_hermes_cancel() -> None:
@@ -327,25 +385,33 @@ def test_build_app_registers_hermes_cancel() -> None:
     assert "hermes_cancel" in tool_names
 
 
-def test_hermes_cancel_releases_in_flight_job() -> None:
-    """Cancel while running -> status flips to cancelled. The worker is still
-    running on a real thread; we let it finish in this test to verify the
-    late-arriving result doesn't undo the cancellation (separate test below)."""
+def test_hermes_cancel_stops_running_run_then_tombstones() -> None:
+    """Cancel while running -> the run is stopped remotely, then the job
+    flips to cancelled. The watcher is still polling on a real thread; we let
+    it observe the (late) completed status to verify it cannot undo the
+    cancellation."""
     cfg = _config()
     client = MagicMock()
 
     started = threading.Event()
     release = threading.Event()
 
-    def hold(*_a: object, **_kw: object) -> str:
+    def slow_start(prompt: str, session_id: str | None = None) -> str:
+        del prompt, session_id
         started.set()
-        release.wait(timeout=2)
-        return "would-be-result"
+        return "run_hold"
 
-    client.ask.side_effect = hold
+    client.start_run.side_effect = slow_start
+
+    def hold_poll(_run_id: str) -> dict[str, object]:
+        if not release.is_set():
+            return {"run_id": "run_hold", "status": "running"}
+        return {"run_id": "run_hold", "status": "completed", "output": "would-be-result"}
+
+    client.get_run.side_effect = hold_poll
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     cancel_tool = mcp._tool_manager.get_tool("hermes_cancel")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
@@ -353,14 +419,19 @@ def test_hermes_cancel_releases_in_flight_job() -> None:
 
     submit = json.loads(ask_tool.fn(prompt="x", async_mode=True))
     assert started.wait(timeout=1.0)
+    # Cancel must only fire once the watcher recorded the run id — otherwise
+    # there would be nothing to stop.
+    _await_attached_run(jobs, submit["job_id"], "run_hold")
 
     cancel_payload = json.loads(cancel_tool.fn(job_id=submit["job_id"]))
     assert cancel_payload["status"] == "cancelled"
     assert "finished_at" in cancel_payload
+    # Real cancellation: the gateway run was interrupted, not just tombstoned.
+    client.stop_run.assert_called_once_with("run_hold")
 
-    # Let the worker thread finish; status must remain cancelled.
+    # Let the watcher observe the late result; status must remain cancelled.
     release.set()
-    time.sleep(0.05)  # let the worker's mark_completed fire
+    time.sleep(0.05)  # let the watcher's mark_completed fire (and be refused)
     after = json.loads(check_tool.fn(job_id=submit["job_id"]))
     assert after["status"] == "cancelled"
     assert "result" not in after
@@ -368,11 +439,10 @@ def test_hermes_cancel_releases_in_flight_job() -> None:
 
 def test_hermes_cancel_is_noop_on_completed_job() -> None:
     cfg = _config()
-    client = MagicMock()
-    client.ask.return_value = "the answer"
+    client = _completed_client()
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     cancel_tool = mcp._tool_manager.get_tool("hermes_cancel")
     assert ask_tool is not None and cancel_tool is not None
@@ -383,6 +453,9 @@ def test_hermes_cancel_is_noop_on_completed_job() -> None:
     payload = json.loads(cancel_tool.fn(job_id=submit["job_id"]))
     assert payload["status"] == "completed"
     assert payload["result"] == "the answer"
+    # A finished run must not be stopped retroactively.
+    client.stop_run.assert_not_called()
+    client.cancel_queued_run.assert_not_called()
 
 
 def test_hermes_cancel_unknown_job_id() -> None:
@@ -405,11 +478,10 @@ def test_build_app_registers_hermes_reset() -> None:
 
 def test_hermes_reset_clears_all_jobs_and_reports_counts() -> None:
     cfg = _config()
-    client = MagicMock()
-    client.ask.return_value = "the answer"
+    client = _completed_client()
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     reset_tool = mcp._tool_manager.get_tool("hermes_reset")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
@@ -442,11 +514,10 @@ def test_submit_works_after_reset_with_fresh_job_id() -> None:
     """After hermes_reset, hermes_ask must succeed and return a brand new
     job_id — no leftover state should pin or collide with the old one."""
     cfg = _config()
-    client = MagicMock()
-    client.ask.return_value = "fresh answer"
+    client = _completed_client("fresh answer")
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     reset_tool = mcp._tool_manager.get_tool("hermes_reset")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
@@ -468,23 +539,30 @@ def test_submit_works_after_reset_with_fresh_job_id() -> None:
 
 
 def test_hermes_reset_clears_in_flight_job_without_blocking() -> None:
-    """Reset while a worker is mid-flight: the job disappears immediately,
-    and the worker's eventual mark_completed becomes a safe no-op."""
+    """Reset while a watcher is mid-flight: the job disappears immediately,
+    and the watcher's eventual terminal write becomes a safe no-op."""
     cfg = _config()
     client = MagicMock()
 
     started = threading.Event()
     release = threading.Event()
 
-    def hold(*_a: object, **_kw: object) -> str:
+    def slow_start(prompt: str, session_id: str | None = None) -> str:
+        del prompt, session_id
         started.set()
-        release.wait(timeout=2)
-        return "would-be-result"
+        return "run_hold"
 
-    client.ask.side_effect = hold
+    client.start_run.side_effect = slow_start
+
+    def hold_poll(_run_id: str) -> dict[str, object]:
+        if not release.is_set():
+            return {"run_id": "run_hold", "status": "running"}
+        return {"run_id": "run_hold", "status": "completed", "output": "would-be-result"}
+
+    client.get_run.side_effect = hold_poll
 
     jobs = JobStore()
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     reset_tool = mcp._tool_manager.get_tool("hermes_reset")
     check_tool = mcp._tool_manager.get_tool("hermes_check")
@@ -492,13 +570,16 @@ def test_hermes_reset_clears_in_flight_job_without_blocking() -> None:
 
     submit = json.loads(ask_tool.fn(prompt="x", async_mode=True))
     assert started.wait(timeout=1.0)
+    # Status flips to running once the watcher admits the run; reset must
+    # see the job mid-flight, not pending.
+    _await_job_status(jobs, submit["job_id"], "running")
 
     payload = json.loads(reset_tool.fn())
     assert payload["cleared"] == 1
     assert payload["by_status"] == {"running": 1}
     assert json.loads(check_tool.fn(job_id=submit["job_id"]))["status"] == "unknown"
 
-    # Let the worker finish; it must not resurrect the wiped job.
+    # Let the watcher finish; it must not resurrect the wiped job.
     release.set()
     time.sleep(0.05)
     assert json.loads(check_tool.fn(job_id=submit["job_id"]))["status"] == "unknown"
@@ -507,33 +588,22 @@ def test_hermes_reset_clears_in_flight_job_without_blocking() -> None:
 
 def test_async_mode_surfaces_capacity_error() -> None:
     """When the JobStore is at capacity, async submission must surface a
-    clear error (not silently drop the request)."""
+    clear error (not silently drop the request). Terminal jobs still occupy
+    their slots until the 24h TTL reaps them."""
     cfg = _config()
-    client = MagicMock()
+    client = _completed_client()
 
     jobs = JobStore(max_jobs=1)
-    mcp = build_app(cfg, client, jobs=jobs)
+    mcp = _build(cfg, client, jobs=jobs)
     ask_tool = mcp._tool_manager.get_tool("hermes_ask")
     assert ask_tool is not None
 
-    # First async submission fills the only slot.
-    started = threading.Event()
-    release = threading.Event()
-
-    def hold(*_a: object, **_kw: object) -> str:
-        started.set()
-        release.wait(timeout=2)
-        return "done"
-
-    client.ask.side_effect = hold
-
+    # First async submission fills the only slot (the completed job stays in
+    # the store, queryable, until its TTL expires).
     first = json.loads(ask_tool.fn(prompt="a", async_mode=True))
     assert first["status"] == "pending"
-    assert started.wait(timeout=1.0)
+    _await_job(jobs, first["job_id"])
 
-    # Second submission must raise — store is at capacity (1) while job #1 runs.
+    # Second submission must raise — store is at capacity (1).
     with pytest.raises(RuntimeError, match="capacity"):
         ask_tool.fn(prompt="b", async_mode=True)
-
-    release.set()
-    _await_job(jobs, first["job_id"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -319,3 +320,218 @@ def test_to_dict_cancelled_has_no_result_or_error() -> None:
     assert "result" not in d
     assert "error" not in d
     assert "finished_at" in d
+
+
+# --- run linkage (hermes_run_id / run_status) ---------------------------------
+
+
+def test_to_dict_includes_run_fields_when_set() -> None:
+    job = Job(job_id="abc", created_at=1.0, hermes_run_id="run_1", run_status="running")
+    d = job.to_dict()
+    assert d["hermes_run_id"] == "run_1"
+    assert d["run_status"] == "running"
+
+
+def test_to_dict_omits_run_fields_when_unset() -> None:
+    d = Job(job_id="abc", created_at=1.0).to_dict()
+    assert "hermes_run_id" not in d
+    assert "run_status" not in d
+
+
+def test_attach_run_records_and_dedupes() -> None:
+    store = JobStore()
+    job = store.create()
+    assert store.attach_run(job.job_id, "run_1") is True
+    after = store.get(job.job_id)
+    assert after is not None
+    assert after.hermes_run_id == "run_1"
+    assert store.attach_run(job.job_id, "run_1") is False  # unchanged -> no write
+    assert store.attach_run("no-such-job", "run_1") is False
+
+
+def test_attach_run_records_even_after_cancel() -> None:
+    """A hermes_cancel racing run admission must not orphan the live run:
+    the id is still recorded even though the job is already terminal."""
+    store = JobStore()
+    job = store.create()
+    store.mark_cancelled(job.job_id)
+    assert store.attach_run(job.job_id, "run_orphan") is True
+    after = store.get(job.job_id)
+    assert after is not None
+    assert after.hermes_run_id == "run_orphan"
+    assert after.status == "cancelled"
+
+
+def test_update_run_status_tracks_changes_only() -> None:
+    store = JobStore()
+    job = store.create()
+    assert store.update_run_status(job.job_id, "queued") is True
+    assert store.update_run_status(job.job_id, "queued") is False  # unchanged
+    assert store.update_run_status(job.job_id, "running") is True
+    assert store.update_run_status("no-such-job", "running") is False
+    after = store.get(job.job_id)
+    assert after is not None
+    assert after.run_status == "running"
+
+
+# --- listing -----------------------------------------------------------------
+
+
+def test_list_jobs_filters_by_session_and_status_newest_first() -> None:
+    store = JobStore()
+    a1 = store.create(session_id="s1")
+    a2 = store.create(session_id="s1")
+    b1 = store.create(session_id="s2")
+    c = store.create()  # no session
+    store.mark_completed(a1.job_id, "one")
+    store.mark_failed(b1.job_id, "boom")
+    store.mark_completed(c.job_id, "no-session")
+
+    assert [j.job_id for j in store.list_jobs()] == [c.job_id, b1.job_id, a2.job_id, a1.job_id]
+    assert [j.job_id for j in store.list_jobs(session_id="s1")] == [a2.job_id, a1.job_id]
+    assert [j.job_id for j in store.list_jobs(status="completed")] == [c.job_id, a1.job_id]
+    assert [j.job_id for j in store.list_jobs(session_id="s2", status="failed")] == [b1.job_id]
+    assert store.list_jobs(session_id="s1", status="failed") == []
+
+
+def test_sessions_summary_counts_and_last_status() -> None:
+    store = JobStore()
+    s1a = store.create(session_id="s1")
+    s1b = store.create(session_id="s1")
+    s2 = store.create(session_id="s2")
+    store.create()  # sessionless jobs belong to no session
+    store.mark_completed(s1a.job_id, "old")
+    store.mark_running(s1b.job_id)
+    store.mark_failed(s2.job_id, "boom")
+
+    summary = store.sessions_summary()
+    by_id = {entry["session_id"]: entry for entry in summary}
+    assert set(by_id) == {"s1", "s2"}
+    assert by_id["s1"] == {"session_id": "s1", "job_count": 2, "last_status": "running"}
+    assert by_id["s2"] == {"session_id": "s2", "job_count": 1, "last_status": "failed"}
+    # Most recently active session first (s2's job was created last).
+    assert [entry["session_id"] for entry in summary] == ["s2", "s1"]
+
+
+def test_sessions_summary_on_empty_store() -> None:
+    assert JobStore().sessions_summary() == []
+
+
+# --- durable JSONL log --------------------------------------------------------
+
+
+def test_log_path_defaults_to_none_for_bare_store() -> None:
+    """Bare JobStore() (the test default) never touches the disk; the
+    './jobs.jsonl' default lives in Config.job_log_path, applied by build_app."""
+    assert JobStore().log_path is None
+
+
+def test_log_persists_every_state_change_and_reloads(tmp_path: Path) -> None:
+    import json as _json
+
+    path = str(tmp_path / "jobs.jsonl")
+    store = JobStore(log_path=path)
+    a = store.create(prompt_chars=5, session_id="sess-1")
+    b = store.create()
+    store.mark_running(a.job_id)
+    store.attach_run(a.job_id, "run_1")
+    store.update_run_status(a.job_id, "running")
+    store.mark_completed(b.job_id, "done")
+
+    lines = [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 6  # one snapshot per state change
+    for line in lines:
+        assert isinstance(_json.loads(line), dict)
+
+    reloaded = JobStore(log_path=path)
+    assert len(reloaded) == 2
+    ja = reloaded.get(a.job_id)
+    assert ja is not None
+    assert ja.status == "running"
+    assert ja.session_id == "sess-1"
+    assert ja.prompt_chars == 5
+    assert ja.hermes_run_id == "run_1"
+    assert ja.run_status == "running"
+    assert ja.result is None
+    jb = reloaded.get(b.job_id)
+    assert jb is not None
+    assert jb.status == "completed"
+    assert jb.result == "done"
+    assert jb.finished_at is not None
+
+
+def test_reload_latest_line_wins(tmp_path: Path) -> None:
+    import json as _json
+
+    now = time.time()
+    path = tmp_path / "jobs.jsonl"
+    pending = Job(job_id="j1", created_at=now - 10.0).to_record()
+    done = Job(
+        job_id="j1",
+        created_at=now - 10.0,
+        status="completed",
+        result="final",
+        finished_at=now,
+    ).to_record()
+    path.write_text(_json.dumps(pending) + "\n" + _json.dumps(done) + "\n", encoding="utf-8")
+
+    reloaded = JobStore(log_path=str(path))
+    job = reloaded.get("j1")
+    assert job is not None
+    assert job.status == "completed"
+    assert job.result == "final"
+
+
+def test_reload_skips_malformed_lines(tmp_path: Path) -> None:
+    import json as _json
+
+    now = time.time()
+    path = tmp_path / "jobs.jsonl"
+    good = Job(job_id="j1", created_at=now - 10.0, status="completed", result="ok", finished_at=now)
+    path.write_text(
+        _json.dumps(good.to_record())
+        + "\n"
+        + '{"job_id": "trunc'  # crash-truncated write
+        + "\n"
+        + "this is not json at all\n"
+        + '{"no_job_id": true}\n'
+        + "\n",  # blank lines are fine
+        encoding="utf-8",
+    )
+    reloaded = JobStore(log_path=str(path))
+    assert len(reloaded) == 1
+    job = reloaded.get("j1")
+    assert job is not None
+    assert job.result == "ok"
+
+
+def test_reload_drops_expired_terminal_jobs(tmp_path: Path) -> None:
+    import json as _json
+    import time as _time
+
+    path = tmp_path / "jobs.jsonl"
+    store = JobStore(log_path=str(path))
+    job = store.create()
+    store.mark_completed(job.job_id, "ancient")
+
+    records = [_json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    records[-1]["finished_at"] = _time.time() - 3600  # 1h ago
+    path.write_text("\n".join(_json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    reloaded = JobStore(log_path=str(path), ttl_seconds=10)
+    assert reloaded.get(job.job_id) is None
+    assert len(reloaded) == 0
+
+
+def test_reset_truncates_log_so_restart_cannot_resurrect(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.jsonl"
+    store = JobStore(log_path=str(path))
+    store.create()
+    store.create()
+    assert path.read_text(encoding="utf-8").strip()
+
+    cleared, _ = store.reset_all()
+    assert cleared == 2
+    assert path.read_text(encoding="utf-8") == ""
+
+    assert len(JobStore(log_path=str(path))) == 0
