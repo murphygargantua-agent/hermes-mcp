@@ -413,12 +413,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.
 This repo uses **GitFlow + [semantic-release](https://semantic-release.gitbook.io/)**:
 
 - Branch `feature/*` or `fix/*` off **`develop`**; open PRs against `develop`.
+- CI (lint + type check + tests) runs on **every branch** — any push and any
+  PR — not just `main`/`develop`.
 - Merging `develop` into `main` cuts a release: CI on `main` runs
   semantic-release, which computes the next version from
   [Conventional Commit](https://www.conventionalcommits.org/) messages
   (`feat:` → minor, `fix:` → patch, `BREAKING CHANGE` → major;
   `docs:`/`chore:` → no release), writes it into `pyproject.toml`, commits it,
-  and pushes a `vX.Y.Z` tag.
+  and pushes a `vX.Y.Z` tag. Pushes to **`alpha`** cut pre-releases
+  (`vX.Y.Z-alpha.N`) on the same machinery.
 - **Do not bump versions or create tags by hand** — releases are derived from
   commit messages. The tag push then triggers the `release` workflow
   (build + GitHub Release; publishing to PyPI only runs on the upstream

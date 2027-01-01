@@ -22,7 +22,7 @@ pytest
 
 1. Open an issue first for anything beyond a typo or doc fix. Especially before adding new MCP tools or new dependencies — the project deliberately keeps its surface tiny.
 2. Branch off **`develop`** — `feature/<summary>` for new work, `fix/<summary>` for bug fixes — make focused commits, add tests for new behavior.
-3. Open a PR **against `develop`**. CI must pass before review.
+3. Open a PR **against `develop`**. CI runs on **every branch** (any push + any PR) and must pass before review.
 4. Keep `CHANGELOG.md` updated under the `Unreleased` section.
 5. Releases happen when `develop` is merged into `main` (see [Release process](#release-process)); never open PRs against `main` directly.
 
@@ -69,8 +69,13 @@ See [SECURITY.md](SECURITY.md). Do not open public issues for vulnerabilities.
 
 Fully automated — **no manual version bumps and no hand-made tags.**
 
-1. Merge `develop` into `main` (the only branch semantic-release publishes from).
-2. CI's `release` job (`.github/workflows/ci.yml`, push to `main` only) runs
+1. Merge `develop` into `main`. semantic-release publishes **stable**
+   releases from `main` and **pre-releases** from `alpha` — the only two
+   release branches (the tool's defaults also cover `master`, `next`,
+   `next-major`, `beta` and maintenance branches, which this repo does not
+   use).
+2. CI's `release` job (`.github/workflows/ci.yml`, push to `main` or
+   `alpha` only) runs
    [semantic-release](https://semantic-release.gitbook.io/), which:
    - analyzes Conventional Commit messages since the last tag and computes the
      next version (`fix:` → patch, `feat:` → minor, `BREAKING CHANGE` → major;

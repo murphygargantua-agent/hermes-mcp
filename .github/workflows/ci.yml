@@ -1,10 +1,10 @@
 name: CI
 
+# CI runs on every branch: any push (incl. feature/fix/alpha) and any PR.
+# The release job below is the only branch-gated piece.
 on:
   push:
-    branches: [main, develop]
   pull_request:
-    branches: [main, develop]
 
 jobs:
   test:
@@ -41,9 +41,9 @@ jobs:
 
   release:
     needs: test
-    # GitFlow: semantic-release runs only on pushes to main (the release
-    # branch). develop pushes and PRs run tests but never cut a release.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # GitFlow: semantic-release publishes only from main (stable) and
+    # alpha (prerelease). Every other branch runs tests but never cuts.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alpha')
     runs-on: ubuntu-latest
     permissions:
       contents: write          # push the release commit + v* tag
