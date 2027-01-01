@@ -55,9 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skipped outside the upstream `mlennie/hermes-mcp` repository (the fork
   cannot publish to a PyPI project it does not own). CI now runs on
   **every branch** (any push + any PR, no branch filter), and
-  `.releaserc.json` narrows semantic-release from its defaults
-  (`master`, `main`, `next`, `next-major`, `beta`, `alpha`, maintenance
-  branches) to just `main` (stable) and `alpha` (prerelease).
+  `.releaserc.json` carries no `branches` override — semantic-release's
+  default branch list applies, so with this repo's layout releases cut
+  from `main` (stable) and `alpha` (prerelease).
 
 ### Security
 - **Reverted the PKCE-only public-client change (never released).** An

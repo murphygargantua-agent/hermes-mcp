@@ -69,11 +69,10 @@ See [SECURITY.md](SECURITY.md). Do not open public issues for vulnerabilities.
 
 Fully automated — **no manual version bumps and no hand-made tags.**
 
-1. Merge `develop` into `main`. semantic-release publishes **stable**
-   releases from `main` and **pre-releases** from `alpha` — the only two
-   release branches (the tool's defaults also cover `master`, `next`,
-   `next-major`, `beta` and maintenance branches, which this repo does not
-   use).
+1. Merge `develop` into `main`. semantic-release runs on its **default
+   branches** (no `branches` override in `.releaserc.json`); with this
+   repo's layout that means stable releases from `main` and pre-releases
+   from `alpha`.
 2. CI's `release` job (`.github/workflows/ci.yml`, push to `main` or
    `alpha` only) runs
    [semantic-release](https://semantic-release.gitbook.io/), which:
