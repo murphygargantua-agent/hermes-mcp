@@ -5,6 +5,7 @@ Called by @semantic-release/exec (prepareCmd) with the next version as $1.
 Keeps the package version in lockstep with the git tag; @semantic-release/git
 commits the updated pyproject.toml as part of the release.
 """
+
 import re
 import sys
 from pathlib import Path
